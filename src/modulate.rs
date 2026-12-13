@@ -12,9 +12,13 @@
 //! about a symbol instead of jumping. Integrate that curve to get phase, take
 //! the sine. The BT parameter sets how gentle the glide is — 2.0 for FT8, 1.0
 //! for FT4, which is tighter because its symbols are shorter.
+//!
+//! JS8 is the exception: JS8Call sends plain continuous-phase FSK, tones held
+//! for a whole symbol with the phase carried across. Shaping would still
+//! decode, but this matches what other JS8 stations put on the air.
 
 use crate::constants::{FT4_SYMBOL_PERIOD, FT8_SYMBOL_PERIOD};
-use crate::decode::{ft4_tones, ft8_tones, Protocol};
+use crate::decode::{fsk8_tones, ft4_tones, ft8_tones, Protocol};
 use crate::message::PAYLOAD_BYTES;
 
 /// π·√(2/ln 2), the constant relating BT to the Gaussian's width.
@@ -93,10 +97,36 @@ fn synth_gfsk(
         signal.push(phi.sin());
         phi = (phi + dphi[k + n_spsym]) % (2.0 * core::f32::consts::PI);
     }
+    ramp_ends(&mut signal, n_spsym);
+    signal
+}
 
-    // Ramp the envelope over an eighth of a symbol at each end. Without it the
-    // transmitter starts and stops on a step, which is a click across the band
-    // — the same reason a key-click filter exists on CW.
+/// Continuous-phase FSK: each tone held for a whole symbol, phase carried
+/// across the steps. Used for JS8.
+fn synth_cpfsk(symbols: &[u8], f0_hz: f32, symbol_period: f32, sample_rate: f32) -> Vec<f32> {
+    let n_spsym = (0.5 + sample_rate * symbol_period) as usize;
+    let spacing = 1.0 / symbol_period;
+    let mut signal = Vec::with_capacity(symbols.len() * n_spsym);
+    // Phase accumulated in f64: over a 30 s Slow burst an f32 accumulator
+    // would drift by a noticeable fraction of a cycle.
+    let mut phi = 0.0f64;
+    for &sym in symbols {
+        let dphi =
+            core::f64::consts::TAU * (f0_hz + sym as f32 * spacing) as f64 / sample_rate as f64;
+        for _ in 0..n_spsym {
+            signal.push(phi.sin() as f32);
+            phi = (phi + dphi) % core::f64::consts::TAU;
+        }
+    }
+    ramp_ends(&mut signal, n_spsym);
+    signal
+}
+
+/// Ramp the envelope over an eighth of a symbol at each end. Without it the
+/// transmitter starts and stops on a step, which is a click across the band
+/// — the same reason a key-click filter exists on CW.
+fn ramp_ends(signal: &mut [f32], n_spsym: usize) {
+    let n_wave = signal.len();
     let n_ramp = n_spsym / 8;
     for i in 0..n_ramp {
         let env =
@@ -104,13 +134,12 @@ fn synth_gfsk(
         signal[i] *= env;
         signal[n_wave - 1 - i] *= env;
     }
-    signal
 }
 
 /// Turn a message payload into transmittable audio.
 ///
-/// Returns 12.64 s of samples for FT8, 5.04 s for FT4 — the transmission
-/// itself, not the whole slot. The caller is responsible for starting it at
+/// Returns 12.64 s of samples for FT8, 5.04 s for FT4, 79 symbols for JS8 —
+/// the transmission itself, not the whole slot. The caller is responsible for starting it at
 /// the UTC slot boundary and for keying the radio; both are station-specific
 /// and do not belong in a library.
 ///
@@ -140,6 +169,12 @@ pub fn modulate(
             f0_hz,
             FT4_BT,
             FT4_SYMBOL_PERIOD,
+            sample_rate,
+        ),
+        Protocol::Js8(sm) => synth_cpfsk(
+            &fsk8_tones(sm.fsk8(), payload),
+            f0_hz,
+            sm.symbol_period(),
             sample_rate,
         ),
     }

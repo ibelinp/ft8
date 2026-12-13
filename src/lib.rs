@@ -33,6 +33,12 @@
 //! LDPC(174,91), CRC-14 and message unpacking. Encoding too, which exists
 //! mostly so the decoder can be tested without off-air recordings.
 //!
+//! The code, CRC and tone-map layers are table-driven ([`ldpc::LdpcCode`],
+//! [`crc::CrcSpec`], [`Fsk8`](crate::decode::Fsk8)) so that JS8, which shares FT8's frame
+//! shape but uses LDPC(174,87) and CRC-12, can reuse them. JS8 is decoded with
+//! [`Protocol::Js8`] and comes out as raw 72-bit frames ([`js8::Js8Frame`]);
+//! what those frames say is left to the separate `js8` crate.
+//!
 //! Not covered: the contest and nonstandard-callsign message types (0.1–0.4,
 //! 0.6, 3, 4, 5) are *identified* by [`Message::message_type`] but not rendered
 //! as text, and hashed callsigns show as `<...>` since no hash table is kept.
@@ -53,8 +59,10 @@
 #![warn(missing_debug_implementations)]
 
 pub mod constants;
+pub mod constants_js8;
 pub mod crc;
 pub mod decode;
+pub mod js8;
 pub mod ldpc;
 pub mod message;
 pub mod modulate;

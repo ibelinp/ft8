@@ -14,16 +14,118 @@
 use crate::constants::{
     FT4_COSTAS_PATTERN, FT4_GRAY_MAP, FT4_LENGTH_SYNC, FT4_ND, FT4_NN, FT4_NUM_SYNC,
     FT4_SYMBOL_PERIOD, FT4_SYNC_OFFSET, FT4_XOR_SEQUENCE, FT8_COSTAS_PATTERN, FT8_GRAY_MAP,
-    FT8_LENGTH_SYNC, FT8_ND, FT8_NN, FT8_NUM_SYNC, FT8_SYMBOL_PERIOD, FT8_SYNC_OFFSET, LDPC_K,
+    FT8_LENGTH_SYNC, FT8_ND, FT8_NN, FT8_NUM_SYNC, FT8_SYMBOL_PERIOD, FT8_SYNC_OFFSET,
     LDPC_K_BYTES, LDPC_N,
 };
+use crate::constants::{FT4_SLOT_TIME, FT8_SLOT_TIME};
+use crate::crc::{CrcSpec, FT8_CRC, JS8_CRC};
+use crate::js8::Js8Submode;
+use crate::ldpc::{LdpcCode, FT8_LDPC, JS8_LDPC};
 use crate::message::{Message, PAYLOAD_BYTES};
-use crate::{crc, ldpc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Protocol {
     Ft8,
     Ft4,
+    /// JS8 in one of its submodes. Decodes carry raw frames; see [`crate::js8`].
+    Js8(Js8Submode),
+}
+
+impl Protocol {
+    /// Symbol period in seconds; also 1 / tone spacing.
+    pub fn symbol_period(self) -> f32 {
+        match self {
+            Protocol::Ft8 => FT8_SYMBOL_PERIOD,
+            Protocol::Ft4 => FT4_SYMBOL_PERIOD,
+            Protocol::Js8(sm) => sm.symbol_period(),
+        }
+    }
+
+    /// Slot length in seconds.
+    pub fn slot_time(self) -> f32 {
+        match self {
+            Protocol::Ft8 => FT8_SLOT_TIME,
+            Protocol::Ft4 => FT4_SLOT_TIME,
+            Protocol::Js8(sm) => sm.slot_time(),
+        }
+    }
+
+    /// Start times the sync search tries, in symbols from the start of the
+    /// slot. FT8 and FT4 use ft8_lib's −10..20. JS8 searches the same span in
+    /// *seconds* as FT8 (−1.6 s to +3.2 s), so the faster submodes are not
+    /// stuck with a window a third of a second wide; for Normal that is again
+    /// exactly −10..20.
+    pub fn time_search(self) -> core::ops::Range<i16> {
+        match self {
+            Protocol::Ft8 | Protocol::Ft4 => -10..20,
+            Protocol::Js8(sm) => {
+                let t = sm.symbol_period();
+                (-1.6 / t).round() as i16..(3.2 / t).round() as i16
+            }
+        }
+    }
+
+    /// The 79-symbol 8-FSK description, for the protocols that have that shape.
+    pub fn fsk8(self) -> Option<&'static Fsk8> {
+        match self {
+            Protocol::Ft8 => Some(&FT8),
+            Protocol::Ft4 => None,
+            Protocol::Js8(sm) => Some(sm.fsk8()),
+        }
+    }
+}
+
+/// What differs between modes that share FT8's frame shape: 79 symbols of
+/// 8-FSK, laid out as 7 sync + 29 data + 7 sync + 29 data + 7 sync, carrying
+/// one 174-bit LDPC codeword in order.
+///
+/// FT8 and every JS8 submode fit this; symbol rate and slot length are
+/// separate, since they belong to the audio side rather than the code.
+#[derive(Clone, Copy, Debug)]
+pub struct Fsk8 {
+    /// Costas array for each of the three sync groups.
+    pub costas: [[u8; 7]; 3],
+    /// Codeword bits (as a 3-bit number) to tone.
+    pub gray: [u8; 8],
+    pub ldpc: &'static LdpcCode,
+    pub crc: &'static CrcSpec,
+}
+
+/// FT8: one Costas array in all three positions, Gray-coded tones.
+pub const FT8: Fsk8 = Fsk8 {
+    costas: [FT8_COSTAS_PATTERN; 3],
+    gray: FT8_GRAY_MAP,
+    ldpc: &FT8_LDPC,
+    crc: &FT8_CRC,
+};
+
+/// JS8 Normal: the "original" Costas array three times, plain binary tones
+/// (no Gray code), LDPC(174,87) and CRC-12. See the js8 repo's JS8_SPEC.md §3.
+pub const JS8_NORMAL: Fsk8 = Fsk8 {
+    costas: [[4, 2, 5, 6, 1, 3, 0]; 3],
+    gray: [0, 1, 2, 3, 4, 5, 6, 7],
+    ldpc: &JS8_LDPC,
+    crc: &JS8_CRC,
+};
+
+/// JS8 Fast, Turbo and Slow: as Normal, but three different Costas arrays.
+pub const JS8_MODIFIED: Fsk8 = Fsk8 {
+    costas: [
+        [0, 6, 2, 3, 5, 4, 1],
+        [1, 5, 0, 2, 3, 6, 4],
+        [2, 5, 0, 6, 4, 1, 3],
+    ],
+    gray: [0, 1, 2, 3, 4, 5, 6, 7],
+    ldpc: &JS8_LDPC,
+    crc: &JS8_CRC,
+};
+
+/// The codes a protocol uses: FT4 shares FT8's.
+fn codes(protocol: Protocol) -> (&'static LdpcCode, &'static CrcSpec) {
+    match protocol {
+        Protocol::Ft8 | Protocol::Ft4 => (&FT8_LDPC, &FT8_CRC),
+        Protocol::Js8(_) => (&JS8_LDPC, &JS8_CRC),
+    }
 }
 
 /// FFT magnitudes for one slot, `[block][time_sub][freq_sub][bin]`.
@@ -110,9 +212,12 @@ fn cand_base(wf: &Waterfall, c: &Candidate) -> isize {
 #[allow(clippy::needless_range_loop)]
 fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
     let (num_sync, length_sync, sync_offset, max_tone) = match wf.protocol {
-        Protocol::Ft8 => (FT8_NUM_SYNC, FT8_LENGTH_SYNC, FT8_SYNC_OFFSET, 7usize),
+        Protocol::Ft8 | Protocol::Js8(_) => {
+            (FT8_NUM_SYNC, FT8_LENGTH_SYNC, FT8_SYNC_OFFSET, 7usize)
+        }
         Protocol::Ft4 => (FT4_NUM_SYNC, FT4_LENGTH_SYNC, FT4_SYNC_OFFSET, 3usize),
     };
+    let fsk8 = wf.protocol.fsk8();
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, c);
     let mut score = 0i32;
@@ -121,7 +226,7 @@ fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
     for m in 0..num_sync {
         for k in 0..length_sync {
             let block = match wf.protocol {
-                Protocol::Ft8 => sync_offset * m + k,
+                Protocol::Ft8 | Protocol::Js8(_) => sync_offset * m + k,
                 // FT4's first symbol is a ramp, so its sync groups start at 1.
                 Protocol::Ft4 => 1 + sync_offset * m + k,
             };
@@ -133,9 +238,9 @@ fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
                 break;
             }
             let p = base + block as isize * stride;
-            let sm = match wf.protocol {
-                Protocol::Ft8 => FT8_COSTAS_PATTERN[k] as isize,
-                Protocol::Ft4 => FT4_COSTAS_PATTERN[m][k] as isize,
+            let sm = match fsk8 {
+                Some(f) => f.costas[m][k] as isize,
+                None => FT4_COSTAS_PATTERN[m][k] as isize,
             };
             // The bounds above guarantee p + sm is inside `mag`; the neighbour
             // reads are each additionally guarded.
@@ -211,7 +316,7 @@ pub fn find_candidates(wf: &Waterfall, heap: &mut [Candidate], min_score: i16) -
         return 0;
     }
     let num_tones = match wf.protocol {
-        Protocol::Ft8 => 8,
+        Protocol::Ft8 | Protocol::Js8(_) => 8,
         Protocol::Ft4 => 4,
     };
     let capacity = heap.len();
@@ -219,7 +324,7 @@ pub fn find_candidates(wf: &Waterfall, heap: &mut [Candidate], min_score: i16) -
 
     for time_sub in 0..wf.time_osr as u8 {
         for freq_sub in 0..wf.freq_osr as u8 {
-            for time_offset in -10i16..20 {
+            for time_offset in wf.protocol.time_search() {
                 for freq_offset in 0..(wf.num_bins as i16 - num_tones + 1) {
                     let mut cand = Candidate {
                         score: 0,
@@ -281,10 +386,10 @@ fn max4(a: f32, b: f32, c: f32, d: f32) -> f32 {
 
 /// Soft bits for one 8-FSK symbol: for each of the 3 bits, the strongest tone
 /// that would set it minus the strongest that would clear it.
-fn ft8_extract_symbol(mag: &[u8], out: &mut [f32]) {
+fn fsk8_extract_symbol(mag: &[u8], gray: &[u8; 8], out: &mut [f32]) {
     let mut s2 = [0.0f32; 8];
     for (j, s) in s2.iter_mut().enumerate() {
-        *s = mag_db(mag[FT8_GRAY_MAP[j] as usize]);
+        *s = mag_db(mag[gray[j] as usize]);
     }
     out[0] = max4(s2[4], s2[5], s2[6], s2[7]) - max4(s2[0], s2[1], s2[2], s2[3]);
     out[1] = max4(s2[2], s2[3], s2[6], s2[7]) - max4(s2[0], s2[1], s2[4], s2[5]);
@@ -306,15 +411,16 @@ fn extract_likelihood(wf: &Waterfall, c: &Candidate, log174: &mut [f32; LDPC_N])
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, c);
     let (nd, bits_per_sym) = match wf.protocol {
-        Protocol::Ft8 => (FT8_ND, 3),
+        Protocol::Ft8 | Protocol::Js8(_) => (FT8_ND, 3),
         Protocol::Ft4 => (FT4_ND, 2),
     };
+    let fsk8 = wf.protocol.fsk8();
 
     for k in 0..nd {
         // Data symbols are interleaved with the sync groups, so symbol k of the
         // payload sits at a channel-symbol index that jumps past each one.
         let sym_idx = match wf.protocol {
-            Protocol::Ft8 => k + if k < 29 { 7 } else { 14 },
+            Protocol::Ft8 | Protocol::Js8(_) => k + if k < 29 { 7 } else { 14 },
             Protocol::Ft4 => {
                 k + if k < 29 {
                     5
@@ -332,9 +438,9 @@ fn extract_likelihood(wf: &Waterfall, c: &Candidate, log174: &mut [f32; LDPC_N])
         }
         let p = (base + sym_idx as isize * stride) as usize;
         let window = &wf.mag[p..];
-        match wf.protocol {
-            Protocol::Ft8 => ft8_extract_symbol(window, &mut log174[bit_idx..bit_idx + 3]),
-            Protocol::Ft4 => ft4_extract_symbol(window, &mut log174[bit_idx..bit_idx + 2]),
+        match fsk8 {
+            Some(f) => fsk8_extract_symbol(window, &f.gray, &mut log174[bit_idx..bit_idx + 3]),
+            None => ft4_extract_symbol(window, &mut log174[bit_idx..bit_idx + 2]),
         }
     }
 }
@@ -399,19 +505,25 @@ fn pack_bits(bits: &[u8], num_bits: usize, packed: &mut [u8]) {
 /// Public because it is what a transmitter needs, and because the SNR estimate
 /// below works by re-deriving what *should* have been on the air and comparing.
 pub fn ft8_tones(payload: &[u8; PAYLOAD_BYTES]) -> [u8; FT8_NN] {
-    let mut a91 = [0u8; LDPC_K_BYTES];
-    crc::add(payload, &mut a91);
-    let codeword = ldpc::encode(&a91);
+    fsk8_tones(&FT8, payload)
+}
+
+/// The 79 tones for any [`Fsk8`] mode.
+///
+/// `payload` holds the bits the CRC protects (77 for FT8; 75 for JS8, i.e.
+/// 72 frame bits + 3 i3 bits), packed MSB first. Bits past that are ignored.
+pub fn fsk8_tones(mode: &Fsk8, payload: &[u8]) -> [u8; FT8_NN] {
+    let mut a = [0u8; LDPC_K_BYTES];
+    mode.crc.add(payload, &mut a);
+    let codeword = mode.ldpc.encode(&a);
 
     let mut tones = [0u8; FT8_NN];
-    for (i, &t) in FT8_COSTAS_PATTERN.iter().enumerate() {
-        tones[i] = t;
-        tones[36 + i] = t;
-        tones[72 + i] = t;
+    for (m, group) in mode.costas.iter().enumerate() {
+        tones[FT8_SYNC_OFFSET * m..FT8_SYNC_OFFSET * m + FT8_LENGTH_SYNC].copy_from_slice(group);
     }
     for k in 0..FT8_ND {
         let bits = (codeword[3 * k] << 2) | (codeword[3 * k + 1] << 1) | codeword[3 * k + 2];
-        tones[k + if k < 29 { 7 } else { 14 }] = FT8_GRAY_MAP[bits as usize];
+        tones[k + if k < 29 { 7 } else { 14 }] = mode.gray[bits as usize];
     }
     tones
 }
@@ -428,8 +540,8 @@ pub fn ft4_tones(payload: &[u8; PAYLOAD_BYTES]) -> [u8; FT4_NN] {
         *p ^= x;
     }
     let mut a91 = [0u8; LDPC_K_BYTES];
-    crc::add(&scrambled, &mut a91);
-    let codeword = ldpc::encode(&a91);
+    FT8_CRC.add(&scrambled, &mut a91);
+    let codeword = FT8_LDPC.encode(&a91);
 
     let mut tones = [0u8; FT4_NN];
     for m in 0..FT4_NUM_SYNC {
@@ -472,9 +584,11 @@ pub fn ft4_tones(payload: &[u8; PAYLOAD_BYTES]) -> [u8; FT4_NN] {
 /// result as good to a dB or two rather than calibrated; it comes from
 /// magnitudes already quantised to half a dB.
 fn estimate_snr(wf: &Waterfall, cand: &Candidate, payload: &[u8; PAYLOAD_BYTES]) -> f32 {
-    let (tones, num_tones, symbol_period): (&[u8], i16, f32) = match wf.protocol {
-        Protocol::Ft8 => (&ft8_tones(payload)[..], 8, FT8_SYMBOL_PERIOD),
-        Protocol::Ft4 => (&ft4_tones(payload)[..], 4, FT4_SYMBOL_PERIOD),
+    let symbol_period = wf.protocol.symbol_period();
+    let (tones, num_tones): (&[u8], i16) = match wf.protocol {
+        Protocol::Ft8 => (&ft8_tones(payload)[..], 8),
+        Protocol::Ft4 => (&ft4_tones(payload)[..], 4),
+        Protocol::Js8(sm) => (&fsk8_tones(sm.fsk8(), payload)[..], 8),
     };
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, cand);
@@ -561,26 +675,25 @@ pub fn decode_candidate(
     extract_likelihood(wf, cand, &mut log174);
     normalize_logl(&mut log174);
 
-    let (plain, errors) = ldpc::bp_decode(&log174, max_iterations);
+    let (ldpc, crc) = codes(wf.protocol);
+    let (plain, errors) = ldpc.bp_decode(&log174, max_iterations);
     status.ldpc_errors = errors;
     if errors > 0 {
         return (None, status);
     }
 
-    let mut a91 = [0u8; LDPC_K_BYTES];
-    pack_bits(&plain, LDPC_K, &mut a91);
+    let mut a = [0u8; LDPC_K_BYTES];
+    pack_bits(ldpc.payload(&plain), ldpc.k, &mut a);
 
-    status.crc_extracted = crc::extract(&a91);
-    // The CRC covers the payload zero-extended from 77 to 82 bits.
-    a91[9] &= 0xF8;
-    a91[10] = 0;
-    status.crc_calculated = crc::compute(&a91, 96 - 14);
+    status.crc_extracted = crc.extract(&a);
+    status.crc_calculated = crc.calculate(&a);
     if status.crc_extracted != status.crc_calculated {
         return (None, status);
     }
 
+    // The payload proper, with the CRC bits that share its last byte cleared.
     let mut payload = [0u8; PAYLOAD_BYTES];
-    payload.copy_from_slice(&a91[..PAYLOAD_BYTES]);
+    pack_bits(ldpc.payload(&plain), crc.payload_bits, &mut payload);
     if wf.protocol == Protocol::Ft4 {
         // FT4 XORs the message with a fixed sequence so that CQ, which is
         // mostly zeros, does not transmit a long run of one tone.
@@ -747,5 +860,62 @@ mod tests {
         }
         assert_eq!(sqrtf(0.0), 0.0);
         assert_eq!(sqrtf(-1.0), 0.0);
+    }
+
+    /// A JS8 frame (12 chars + 3-bit i3) as the 75 bits the CRC protects.
+    fn js8_payload(frame: &str, i3: u8) -> [u8; 10] {
+        const A: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+";
+        let mut v: u128 = 0;
+        for c in frame.bytes() {
+            v = (v << 6) | A.iter().position(|&x| x == c).unwrap() as u128;
+        }
+        v = (v << 3) | i3 as u128;
+        let mut out = [0u8; 10];
+        for i in 0..75 {
+            out[i / 8] |= (((v >> (74 - i)) & 1) as u8) << (7 - i % 8);
+        }
+        out
+    }
+
+    /// js8 repo tests/vectors.json "tones": the LDPC part of these was checked
+    /// against JS8Call's Fortran encoder, and the CRC against Boost.
+    #[test]
+    fn js8_tones_match_reference_vectors() {
+        for (frame, i3, mode, want) in [
+            (
+                "000000000000",
+                0,
+                &JS8_NORMAL,
+                "4256130435305500546507216224600366624256130000000000000000000000000000524256130",
+            ),
+            (
+                "SN5-lUuJkby0",
+                3,
+                &JS8_NORMAL,
+                "4256130642266077044134604017266636314256130342705765736702356457400316024256130",
+            ),
+            (
+                "SN5-lUuJkby0",
+                3,
+                &JS8_MODIFIED,
+                "0623541642266077044134604017266636311502364342705765736702356457400316022506413",
+            ),
+        ] {
+            let got: String = fsk8_tones(mode, &js8_payload(frame, i3))
+                .iter()
+                .map(|t| char::from(b'0' + t))
+                .collect();
+            assert_eq!(got, want, "{frame} i3={i3}");
+        }
+    }
+
+    /// Going through the generic path must not change what FT8 transmits.
+    #[test]
+    fn ft8_tones_unchanged_by_fsk8() {
+        let msg = Message::encode_std("CQ", "K1ABC", "FN42").unwrap();
+        let t = ft8_tones(&msg.payload);
+        assert_eq!(&t[..7], &FT8_COSTAS_PATTERN);
+        assert_eq!(&t[36..43], &FT8_COSTAS_PATTERN);
+        assert_eq!(&t[72..], &FT8_COSTAS_PATTERN);
     }
 }
