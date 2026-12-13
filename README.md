@@ -123,6 +123,14 @@ and a single wrong digit surfaces much later as "some messages just don't
 decode". The tests pin byte sums plus two structural invariants: `Nm`'s padding
 must be zero past `Num_rows`, and `Mn` must be the exact transpose of `Nm`.
 
+The JS8 LDPC(174,87) tables (`src/constants_js8.rs`) are generated the same
+way, by `tools/gen_js8_constants.py`, from the `tables/ldpc_174_87.json` in the
+[js8](https://github.com/ibelinp/js8) repo, and pinned the same way. Both codes
+run through one table-driven encoder and decoder (`ldpc::LdpcCode`), as do
+the two CRCs (`crc::CrcSpec`) and the two tone maps (`decode::Fsk8`). JS8
+receive itself is not wired up yet; so far only its tones are generated and
+tested against the js8 repo's vectors.
+
 That transpose check matters more than it looks. A transposed or off-by-one
 matrix still decodes clean signals perfectly; it only shows up as degraded
 weak-signal performance. So the test that actually catches it is the one
@@ -135,4 +143,6 @@ MIT — its licence is included as `LICENSE-ft8_lib` and must travel with any co
 
 The LDPC matrices originate in WSJT-X (`ldpc_174_91_c_reordered_parity.f90`,
 `bpdecode174.f90`). They are code *parameters* published in the FT8
-specification rather than WSJT-X source, so no GPL obligation attaches.
+specification rather than WSJT-X source, so no GPL obligation attaches. The
+JS8 tables are likewise code parameters (the LDPC(174,87) code FT8 used before
+WSJT-X 2.0), taken from JS8Call's source as data only.
