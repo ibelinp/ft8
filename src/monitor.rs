@@ -11,10 +11,10 @@
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 use std::sync::Arc;
 
-use crate::constants::{FT4_SLOT_TIME, FT4_SYMBOL_PERIOD, FT8_SLOT_TIME, FT8_SYMBOL_PERIOD};
 use crate::decode::{
     decode_candidate, find_candidates, Candidate, DecodeStatus, Protocol, Waterfall,
 };
+use crate::js8::Js8Frame;
 use crate::message::{Message, MessageType, NoHash};
 use crate::text::Str;
 
@@ -60,16 +60,36 @@ pub struct Decode {
     /// Sync strength. Not an SNR — see `status.snr_db` for that.
     pub score: i16,
     pub status: DecodeStatus,
+    /// What was decoded. For [`Protocol::Js8`] `message` is not an FT8
+    /// message but a JS8 frame; read it with [`js8_frame`](Self::js8_frame).
+    pub protocol: Protocol,
 }
 
 impl Decode {
+    /// The JS8 frame, if this came from a [`Protocol::Js8`] monitor.
+    pub fn js8_frame(&self) -> Option<Js8Frame> {
+        match self.protocol {
+            Protocol::Js8(_) => Some(Js8Frame::from_payload(&self.message.payload)),
+            _ => None,
+        }
+    }
+
     /// The message as you would see it in a decode list, e.g. `CQ K1ABC FN42`.
     ///
     /// Message types this crate does not render yet come back as `<type>` —
     /// visible as "something was here" rather than silently dropped, which is
     /// what makes a missing decode debuggable.
+    ///
+    /// For JS8 this is the raw frame and its i3 flags, e.g. `SN5-lUuJkby0 3`;
+    /// turning that into words is the `js8` crate's job.
     pub fn text(&self) -> Str<40> {
         let mut out = Str::new();
+        if let Some(frame) = self.js8_frame() {
+            out.push_str(frame.as_str());
+            out.push(b' ');
+            out.push(b'0' + frame.i3);
+            return out;
+        }
         match self.message.message_type() {
             MessageType::Standard => {
                 if let Ok(m) = self.message.decode_std(&mut NoHash) {
@@ -151,10 +171,8 @@ fn hann(i: usize, n: usize) -> f32 {
 
 impl Monitor {
     pub fn new(cfg: MonitorConfig) -> Self {
-        let (slot_time, symbol_period) = match cfg.protocol {
-            Protocol::Ft8 => (FT8_SLOT_TIME, FT8_SYMBOL_PERIOD),
-            Protocol::Ft4 => (FT4_SLOT_TIME, FT4_SYMBOL_PERIOD),
-        };
+        let slot_time = cfg.protocol.slot_time();
+        let symbol_period = cfg.protocol.symbol_period();
         let block_size = (cfg.sample_rate * symbol_period) as usize;
         let subblock_size = block_size / cfg.time_osr;
         let nfft = block_size * cfg.freq_osr;
@@ -198,7 +216,8 @@ impl Monitor {
         self.block_size
     }
 
-    /// Slot length in seconds: exactly 15 for FT8, 7.5 for FT4.
+    /// Slot length in seconds: exactly 15 for FT8, 7.5 for FT4, and per
+    /// submode for JS8 (15 / 10 / 6 / 30).
     ///
     /// This is the protocol constant, NOT `max_blocks * symbol_period`.
     /// `max_blocks` truncates — 15/0.16 is 93.75, stored as 93 — so deriving
@@ -313,6 +332,7 @@ impl Monitor {
                     * self.symbol_period,
                 score: cand.score,
                 status,
+                protocol: self.protocol,
             });
         }
         out
@@ -322,7 +342,9 @@ impl Monitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::{FT8_COSTAS_PATTERN, FT8_GRAY_MAP, FT8_ND, LDPC_K_BYTES};
+    use crate::constants::{
+        FT8_COSTAS_PATTERN, FT8_GRAY_MAP, FT8_ND, FT8_SYMBOL_PERIOD, LDPC_K_BYTES,
+    };
     use crate::message::NoHash;
     use crate::{crc, ldpc};
 

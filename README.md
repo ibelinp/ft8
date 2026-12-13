@@ -127,9 +127,16 @@ The JS8 LDPC(174,87) tables (`src/constants_js8.rs`) are generated the same
 way, by `tools/gen_js8_constants.py`, from the `tables/ldpc_174_87.json` in the
 [js8](https://github.com/ibelinp/js8) repo, and pinned the same way. Both codes
 run through one table-driven encoder and decoder (`ldpc::LdpcCode`), as do
-the two CRCs (`crc::CrcSpec`) and the two tone maps (`decode::Fsk8`). JS8
-receive itself is not wired up yet; so far only its tones are generated and
-tested against the js8 repo's vectors.
+the two CRCs (`crc::CrcSpec`) and the two tone maps (`decode::Fsk8`).
+
+JS8 (all four submodes: Normal, Fast, Turbo, Slow) is decoded by the same
+`Monitor` with `Protocol::Js8(submode)` and transmitted with `js8::modulate`.
+This crate stops at the frame: a decode is 12 characters plus 3 flag bits
+(`js8::Js8Frame`), and turning frames into callsigns and text is the message
+layer, in the [js8](https://github.com/ibelinp/js8) repo. On simulated
+signals JS8 Normal decodes as well as FT8 does here (half of frames at about
+−19 dB in 2500 Hz); Slow is about 3 dB better, Fast about 2 dB and Turbo
+about 5 dB worse.
 
 That transpose check matters more than it looks. A transposed or off-by-one
 matrix still decodes clean signals perfectly; it only shows up as degraded

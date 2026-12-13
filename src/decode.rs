@@ -17,7 +17,9 @@ use crate::constants::{
     FT8_LENGTH_SYNC, FT8_ND, FT8_NN, FT8_NUM_SYNC, FT8_SYMBOL_PERIOD, FT8_SYNC_OFFSET,
     LDPC_K_BYTES, LDPC_N,
 };
+use crate::constants::{FT4_SLOT_TIME, FT8_SLOT_TIME};
 use crate::crc::{CrcSpec, FT8_CRC, JS8_CRC};
+use crate::js8::Js8Submode;
 use crate::ldpc::{LdpcCode, FT8_LDPC, JS8_LDPC};
 use crate::message::{Message, PAYLOAD_BYTES};
 
@@ -25,6 +27,52 @@ use crate::message::{Message, PAYLOAD_BYTES};
 pub enum Protocol {
     Ft8,
     Ft4,
+    /// JS8 in one of its submodes. Decodes carry raw frames; see [`crate::js8`].
+    Js8(Js8Submode),
+}
+
+impl Protocol {
+    /// Symbol period in seconds; also 1 / tone spacing.
+    pub fn symbol_period(self) -> f32 {
+        match self {
+            Protocol::Ft8 => FT8_SYMBOL_PERIOD,
+            Protocol::Ft4 => FT4_SYMBOL_PERIOD,
+            Protocol::Js8(sm) => sm.symbol_period(),
+        }
+    }
+
+    /// Slot length in seconds.
+    pub fn slot_time(self) -> f32 {
+        match self {
+            Protocol::Ft8 => FT8_SLOT_TIME,
+            Protocol::Ft4 => FT4_SLOT_TIME,
+            Protocol::Js8(sm) => sm.slot_time(),
+        }
+    }
+
+    /// Start times the sync search tries, in symbols from the start of the
+    /// slot. FT8 and FT4 use ft8_lib's −10..20. JS8 searches the same span in
+    /// *seconds* as FT8 (−1.6 s to +3.2 s), so the faster submodes are not
+    /// stuck with a window a third of a second wide; for Normal that is again
+    /// exactly −10..20.
+    pub fn time_search(self) -> core::ops::Range<i16> {
+        match self {
+            Protocol::Ft8 | Protocol::Ft4 => -10..20,
+            Protocol::Js8(sm) => {
+                let t = sm.symbol_period();
+                (-1.6 / t).round() as i16..(3.2 / t).round() as i16
+            }
+        }
+    }
+
+    /// The 79-symbol 8-FSK description, for the protocols that have that shape.
+    pub fn fsk8(self) -> Option<&'static Fsk8> {
+        match self {
+            Protocol::Ft8 => Some(&FT8),
+            Protocol::Ft4 => None,
+            Protocol::Js8(sm) => Some(sm.fsk8()),
+        }
+    }
 }
 
 /// What differs between modes that share FT8's frame shape: 79 symbols of
@@ -76,6 +124,7 @@ pub const JS8_MODIFIED: Fsk8 = Fsk8 {
 fn codes(protocol: Protocol) -> (&'static LdpcCode, &'static CrcSpec) {
     match protocol {
         Protocol::Ft8 | Protocol::Ft4 => (&FT8_LDPC, &FT8_CRC),
+        Protocol::Js8(_) => (&JS8_LDPC, &JS8_CRC),
     }
 }
 
@@ -163,9 +212,12 @@ fn cand_base(wf: &Waterfall, c: &Candidate) -> isize {
 #[allow(clippy::needless_range_loop)]
 fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
     let (num_sync, length_sync, sync_offset, max_tone) = match wf.protocol {
-        Protocol::Ft8 => (FT8_NUM_SYNC, FT8_LENGTH_SYNC, FT8_SYNC_OFFSET, 7usize),
+        Protocol::Ft8 | Protocol::Js8(_) => {
+            (FT8_NUM_SYNC, FT8_LENGTH_SYNC, FT8_SYNC_OFFSET, 7usize)
+        }
         Protocol::Ft4 => (FT4_NUM_SYNC, FT4_LENGTH_SYNC, FT4_SYNC_OFFSET, 3usize),
     };
+    let fsk8 = wf.protocol.fsk8();
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, c);
     let mut score = 0i32;
@@ -174,7 +226,7 @@ fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
     for m in 0..num_sync {
         for k in 0..length_sync {
             let block = match wf.protocol {
-                Protocol::Ft8 => sync_offset * m + k,
+                Protocol::Ft8 | Protocol::Js8(_) => sync_offset * m + k,
                 // FT4's first symbol is a ramp, so its sync groups start at 1.
                 Protocol::Ft4 => 1 + sync_offset * m + k,
             };
@@ -186,9 +238,9 @@ fn sync_score(wf: &Waterfall, c: &Candidate) -> i32 {
                 break;
             }
             let p = base + block as isize * stride;
-            let sm = match wf.protocol {
-                Protocol::Ft8 => FT8.costas[m][k] as isize,
-                Protocol::Ft4 => FT4_COSTAS_PATTERN[m][k] as isize,
+            let sm = match fsk8 {
+                Some(f) => f.costas[m][k] as isize,
+                None => FT4_COSTAS_PATTERN[m][k] as isize,
             };
             // The bounds above guarantee p + sm is inside `mag`; the neighbour
             // reads are each additionally guarded.
@@ -264,7 +316,7 @@ pub fn find_candidates(wf: &Waterfall, heap: &mut [Candidate], min_score: i16) -
         return 0;
     }
     let num_tones = match wf.protocol {
-        Protocol::Ft8 => 8,
+        Protocol::Ft8 | Protocol::Js8(_) => 8,
         Protocol::Ft4 => 4,
     };
     let capacity = heap.len();
@@ -272,7 +324,7 @@ pub fn find_candidates(wf: &Waterfall, heap: &mut [Candidate], min_score: i16) -
 
     for time_sub in 0..wf.time_osr as u8 {
         for freq_sub in 0..wf.freq_osr as u8 {
-            for time_offset in -10i16..20 {
+            for time_offset in wf.protocol.time_search() {
                 for freq_offset in 0..(wf.num_bins as i16 - num_tones + 1) {
                     let mut cand = Candidate {
                         score: 0,
@@ -359,15 +411,16 @@ fn extract_likelihood(wf: &Waterfall, c: &Candidate, log174: &mut [f32; LDPC_N])
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, c);
     let (nd, bits_per_sym) = match wf.protocol {
-        Protocol::Ft8 => (FT8_ND, 3),
+        Protocol::Ft8 | Protocol::Js8(_) => (FT8_ND, 3),
         Protocol::Ft4 => (FT4_ND, 2),
     };
+    let fsk8 = wf.protocol.fsk8();
 
     for k in 0..nd {
         // Data symbols are interleaved with the sync groups, so symbol k of the
         // payload sits at a channel-symbol index that jumps past each one.
         let sym_idx = match wf.protocol {
-            Protocol::Ft8 => k + if k < 29 { 7 } else { 14 },
+            Protocol::Ft8 | Protocol::Js8(_) => k + if k < 29 { 7 } else { 14 },
             Protocol::Ft4 => {
                 k + if k < 29 {
                     5
@@ -385,11 +438,9 @@ fn extract_likelihood(wf: &Waterfall, c: &Candidate, log174: &mut [f32; LDPC_N])
         }
         let p = (base + sym_idx as isize * stride) as usize;
         let window = &wf.mag[p..];
-        match wf.protocol {
-            Protocol::Ft8 => {
-                fsk8_extract_symbol(window, &FT8.gray, &mut log174[bit_idx..bit_idx + 3])
-            }
-            Protocol::Ft4 => ft4_extract_symbol(window, &mut log174[bit_idx..bit_idx + 2]),
+        match fsk8 {
+            Some(f) => fsk8_extract_symbol(window, &f.gray, &mut log174[bit_idx..bit_idx + 3]),
+            None => ft4_extract_symbol(window, &mut log174[bit_idx..bit_idx + 2]),
         }
     }
 }
@@ -533,9 +584,11 @@ pub fn ft4_tones(payload: &[u8; PAYLOAD_BYTES]) -> [u8; FT4_NN] {
 /// result as good to a dB or two rather than calibrated; it comes from
 /// magnitudes already quantised to half a dB.
 fn estimate_snr(wf: &Waterfall, cand: &Candidate, payload: &[u8; PAYLOAD_BYTES]) -> f32 {
-    let (tones, num_tones, symbol_period): (&[u8], i16, f32) = match wf.protocol {
-        Protocol::Ft8 => (&ft8_tones(payload)[..], 8, FT8_SYMBOL_PERIOD),
-        Protocol::Ft4 => (&ft4_tones(payload)[..], 4, FT4_SYMBOL_PERIOD),
+    let symbol_period = wf.protocol.symbol_period();
+    let (tones, num_tones): (&[u8], i16) = match wf.protocol {
+        Protocol::Ft8 => (&ft8_tones(payload)[..], 8),
+        Protocol::Ft4 => (&ft4_tones(payload)[..], 4),
+        Protocol::Js8(sm) => (&fsk8_tones(sm.fsk8(), payload)[..], 8),
     };
     let stride = wf.block_stride() as isize;
     let base = cand_base(wf, cand);
