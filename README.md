@@ -2,6 +2,9 @@
 
 FT8 and FT4 decoding, in pure Rust. Give it audio, get messages.
 
+It is shared as is, in case it is useful to someone. There is no support, but
+you are free to copy it and change it.
+
 ```rust
 use ft8::decode;
 
